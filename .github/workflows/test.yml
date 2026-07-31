@@ -1,0 +1,99 @@
+name: test
+
+# Per standards/github-actions.md, a library repo self-tests INCLUDING a failing case.
+# For a setup action the failure that matters is "fails closed" — an install step that
+# silently continues when verification is impossible is worse than no verification at all,
+# because the green check implies a guarantee that was never made.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: installs and verifies
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: ./
+        with:
+          version: "0.8.0"
+      - name: kubeconform is on PATH and runs
+        run: |
+          set -euo pipefail
+          command -v kubeconform >/dev/null || { echo "::error::kubeconform not on PATH"; exit 1; }
+          kubeconform -v
+          # prove it actually validates: a good manifest passes
+          cat > /tmp/good.yaml <<'EOF'
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: ok
+          data:
+            a: "b"
+          EOF
+          kubeconform -summary /tmp/good.yaml
+          echo "✓ installed, verified, and functional"
+
+  pinned-digest:
+    name: consumer-pinned digest accepted
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: ./
+        with:
+          version: "0.8.0"
+          # published SHA-256 of kubeconform-linux-arm64.tar.gz @ v0.8.0
+          expected-sha256: 1f53fc8e81258197a35e8603054162a5af1de8c5af13746c71ab680d9534ed87
+      - run: kubeconform -v
+
+  wrong-digest-rejected:
+    name: wrong digest must FAIL (fails closed)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - id: setup
+        continue-on-error: true
+        uses: ./
+        with:
+          version: "0.8.0"
+          expected-sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      - name: Assert the install was refused
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.setup.outcome }}" != "failure" ]; then
+            echo "::error::a mismatched checksum did NOT fail the install — verification is not working"; exit 1
+          fi
+          command -v kubeconform >/dev/null \
+            && { echo "::error::kubeconform was installed despite a checksum mismatch"; exit 1; } || true
+          echo "✓ refused to install on checksum mismatch, and installed nothing"
+
+  missing-release-rejected:
+    name: unavailable version must FAIL (fails closed)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - id: setup
+        continue-on-error: true
+        uses: ./
+        with:
+          version: "0.0.0-does-not-exist"
+      - name: Assert it failed rather than continuing
+        run: |
+          set -euo pipefail
+          [ "${{ steps.setup.outcome }}" = "failure" ] \
+            || { echo "::error::a nonexistent release did NOT fail the install"; exit 1; }
+          echo "✓ failed closed on an unavailable release"

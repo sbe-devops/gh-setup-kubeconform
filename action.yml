@@ -1,0 +1,90 @@
+name: Setup kubeconform
+description: >-
+  Install a pinned kubeconform release, verifying the download against the project's
+  published CHECKSUMS. Fails closed when verification is not possible.
+
+# Why this exists (standards/github-actions.md — "Installing tools in workflows"):
+# kubeconform ships no composite setup action (only a Docker action, which cannot be used
+# from inside a composite action that needs the file in RUNNER_TEMP), so per the resolution
+# order this is an SBE gh-setup-<tool> action. It replaces two separate inline `curl`
+# installs that had drifted into different repos.
+#
+# ⚠️ HONEST SCOPE OF THE VERIFICATION. CHECKSUMS is served from the same GitHub release as
+# the tarball, so it proves INTEGRITY (the artifact is intact, and a tarball swapped without
+# updating CHECKSUMS is caught) — it is NOT provenance. Anyone able to replace the release
+# asset could replace CHECKSUMS too. kubeconform does not sign its releases, so signature
+# verification is unavailable upstream. For a stronger guarantee, pass `expected-sha256`:
+# the digest is then pinned in YOUR repo, and any upstream change to the artifact fails the
+# build. Do not read "verified" here as "provenance-checked".
+
+inputs:
+  version:
+    description: kubeconform release to install, without the leading "v" (e.g. 0.8.0).
+    required: false
+    default: "0.8.0"
+  expected-sha256:
+    description: >-
+      Optional. Pin the expected SHA-256 of the platform tarball in the CONSUMER's repo.
+      When set, it is checked INSTEAD of the upstream CHECKSUMS file, so an upstream artifact
+      change fails the build. Strongest option; requires updating on version bumps.
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: The kubeconform version installed.
+    value: ${{ inputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install kubeconform (verified)
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        EXPECTED_SHA256: ${{ inputs.expected-sha256 }}
+      run: |
+        set -euo pipefail
+
+        # Resolve the platform rather than hardcoding it — hardcoding an arch is exactly the
+        # latent break the standard calls out.
+        case "$(uname -m)" in
+          aarch64|arm64) arch=arm64 ;;
+          x86_64|amd64)  arch=amd64 ;;
+          *) echo "::error::unsupported architecture: $(uname -m)"; exit 1 ;;
+        esac
+        case "$(uname -s)" in
+          Linux)  os=linux ;;
+          Darwin) os=darwin ;;
+          *) echo "::error::unsupported OS: $(uname -s)"; exit 1 ;;
+        esac
+
+        asset="kubeconform-${os}-${arch}.tar.gz"
+        base="https://github.com/yannh/kubeconform/releases/download/v${VERSION}"
+        work="$(mktemp -d)"; cd "$work"
+
+        echo "Downloading ${asset} (v${VERSION})"
+        curl -fsSL --retry 3 -o "$asset" "${base}/${asset}"
+
+        if [ -n "$EXPECTED_SHA256" ]; then
+          # Consumer-pinned digest: strongest — detects an upstream artifact change.
+          echo "${EXPECTED_SHA256}  ${asset}" > expected.sha256
+          sha256sum -c expected.sha256 \
+            || { echo "::error::checksum mismatch against the pinned expected-sha256 — refusing to install"; exit 1; }
+          echo "✓ verified against consumer-pinned SHA-256"
+        else
+          # Upstream CHECKSUMS: integrity only (see the note at the top of this file).
+          curl -fsSL --retry 3 -o CHECKSUMS "${base}/CHECKSUMS" \
+            || { echo "::error::could not fetch CHECKSUMS for v${VERSION} — failing closed rather than installing an unverified binary"; exit 1; }
+          [ -s CHECKSUMS ] \
+            || { echo "::error::CHECKSUMS is empty — failing closed"; exit 1; }
+          grep " ${asset}\$" CHECKSUMS > expected.sha256 \
+            || { echo "::error::no CHECKSUMS entry for ${asset} — failing closed"; exit 1; }
+          sha256sum -c expected.sha256 \
+            || { echo "::error::checksum mismatch for ${asset} — refusing to install"; exit 1; }
+          echo "✓ verified against the release CHECKSUMS (integrity, not provenance)"
+        fi
+
+        tar -xzf "$asset" kubeconform
+        sudo install -m 0755 kubeconform /usr/local/bin/kubeconform
+        kubeconform -v
